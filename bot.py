@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import re
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -14,6 +15,13 @@ CREATE TABLE IF NOT EXISTS animes (
     image_id TEXT
 )
 ''')
+
+# Safely add the optional intro animation field to existing databases.
+cursor.execute("PRAGMA table_info(animes)")
+anime_columns = [row[1] for row in cursor.fetchall()]
+if "animation_id" not in anime_columns:
+    cursor.execute("ALTER TABLE animes ADD COLUMN animation_id TEXT")
+    conn.commit()
 
 cursor.execute('''
 CREATE TABLE IF NOT EXISTS sections (
@@ -111,6 +119,24 @@ def get_section_count(section_id):
     row = cursor.fetchone()
     return row[0] if row else 0
 
+def anime_badge(anime_id, name_ar="", name_en=""):
+    name = f"{anime_id} {name_ar} {name_en}".lower()
+    themes = [
+        (("dragon", "دراغ", "بول"), "🐉"),
+        (("naruto", "ناروتو"), "🍥"),
+        (("demon", "قاتل الشياطين"), "⚔️"),
+        (("attack", "هجوم العمالقة"), "🛡️"),
+        (("blue lock", "بلو لوك"), "⚽"),
+        (("bleach", "بليتش"), "✨"),
+        (("jujutsu", "جوجوتسو"), "👁️"),
+        (("hero", "أكاديمية"), "💥"),
+        (("hunter", "هنتر"), "🎯"),
+    ]
+    for words, emoji in themes:
+        if any(word in name for word in words):
+            return emoji
+    return "🎬"
+
 def get_subscription_keyboard(lang="ar"):
     keyboard = []
     link_mapping = [
@@ -175,7 +201,8 @@ async def show_anime_selection(update: Update, context: ContextTypes.DEFAULT_TYP
     for anime in animes:
         a_id, n_ar, n_en = anime
         name = n_en if lang == "en" else n_ar
-        keyboard.append([InlineKeyboardButton(f"🎬 {name}", callback_data=f"anime_{a_id}")])
+        badge = anime_badge(a_id, n_ar, n_en)
+        keyboard.append([InlineKeyboardButton(f"{badge} {name}", callback_data=f"anime_{a_id}")])
     
     reply_markup = InlineKeyboardMarkup(keyboard)
     text = "Select the Anime:" if lang == "en" else "اختر الأنمي المطلوبة:"
@@ -217,6 +244,10 @@ async def show_sections_menu(update: Update, anime_id: str, context: ContextType
         await query.message.delete()
     except Exception:
         pass
+    cursor.execute("SELECT animation_id FROM animes WHERE id = ?", (anime_id,))
+    animation_row = cursor.fetchone()
+    if animation_row and animation_row[0]:
+        await query.message.reply_animation(animation=animation_row[0], caption=f"✨ {text}")
     await query.message.reply_text(text, reply_markup=reply_markup)
 
 async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -240,6 +271,7 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("📂 إضافة قسم جديد", callback_data="add_section_anime_choice")],
         [InlineKeyboardButton("✏️ تعديل اسم قسم", callback_data="edit_section_anime_choice")],
         [InlineKeyboardButton("🖼️ إضافة صورة لقسم أو لنطاق حلقات", callback_data="add_image_anime_choice")],
+        [InlineKeyboardButton("🎞️ إضافة GIF افتتاحي للأنمي", callback_data="set_anime_animation_choice")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     text = "🎛️ أهلاً بك في لوحة تحكم الأدمن المباشرة:\n\nاختر ما تريد فعله من الأزرار بالأسفل:"
@@ -453,6 +485,28 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("✏️ أرسل الاسم الجديد للقسم بالهيئة التالية:\n`الاسم الجديد بالعربي | الاسم الجديد بالانجلش`")
         return
 
+    elif data == "set_anime_animation_choice":
+        if not is_admin(user_id):
+            return
+        cursor.execute("SELECT id, name_ar, name_en FROM animes")
+        animes = cursor.fetchall()
+        keyboard = []
+        for a_id, name_ar, name_en in animes:
+            badge = anime_badge(a_id, name_ar, name_en)
+            keyboard.append([InlineKeyboardButton(f"{badge} {name_ar}", callback_data=f"anime_anim_{a_id}")])
+        keyboard.append([InlineKeyboardButton("🔙 رجوع", callback_data="back_to_admin")])
+        await query.message.edit_text("🎞️ اختر الأنمي الذي تريد إضافة GIF افتتاحي له:", reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+
+    elif data.startswith("anime_anim_"):
+        if not is_admin(user_id):
+            return
+        anime_id = data.replace("anime_anim_", "")
+        context.user_data['target_anime_for_animation'] = anime_id
+        context.user_data['waiting_for_anime_animation'] = True
+        await query.message.reply_text("📤 أرسل GIF متحركًا للأنمي الآن. سيظهر تلقائيًا عند فتح قائمة أقسامه.")
+        return
+
     elif data == "add_image_anime_choice":
         if not is_admin(user_id):
             return
@@ -551,6 +605,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⚠️ صيغة غير صحيحة.")
         return
 
+    if is_admin(user_id) and context.user_data.get('waiting_for_anime_animation'):
+        animation = update.message.animation
+        if animation:
+            anime_id = context.user_data.pop('target_anime_for_animation', None)
+            context.user_data.pop('waiting_for_anime_animation', None)
+            cursor.execute("UPDATE animes SET animation_id = ? WHERE id = ?", (animation.file_id, anime_id))
+            conn.commit()
+            await update.message.reply_text("✅ تم حفظ GIF الافتتاحي للأنمي بنجاح!")
+        else:
+            await update.message.reply_text("⚠️ أرسل ملف GIF متحركًا، وليس صورة ثابتة.")
+        return
+
     if is_admin(user_id) and 'target_section_for_image' in context.user_data:
         photo = update.message.photo
         if photo:
@@ -604,7 +670,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"عذراً، الحلقة رقم ({text}) غير متوفرة حالياً ❌.")
 
 def main():
-    TOKEN = "8911756458:AAEIdRf8-Ojv75UDJ-QV1KDTar9hhJ1aj74"
+    TOKEN = os.getenv("BOT_TOKEN")
+    if not TOKEN:
+        raise RuntimeError("BOT_TOKEN is missing. Set it as a private environment secret before starting the bot.")
     app = ApplicationBuilder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
@@ -616,4 +684,4 @@ def main():
     app.run_polling()
 
 if __name__ == "__main__":
-    bot.infinity_polling()
+    main()
